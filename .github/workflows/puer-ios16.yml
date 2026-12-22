@@ -43,7 +43,14 @@ jobs:
           go version
           test "$(git -C core rev-parse HEAD)" = "$CORE_SHA"
           test "$(git -C apple rev-parse HEAD)" = "$APPLE_SHA"
-          brew install ldid
+          mkdir -p "$RUNNER_TEMP/sfi-tools"
+          curl --fail --location --retry 3 --connect-timeout 20 \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64 \
+            --output "$RUNNER_TEMP/sfi-tools/ldid"
+          printf '%s  %s\n' 'd15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6' "$RUNNER_TEMP/sfi-tools/ldid" | shasum -a 256 -c -
+          chmod 0755 "$RUNNER_TEMP/sfi-tools/ldid"
+          file "$RUNNER_TEMP/sfi-tools/ldid" | grep -F x86_64
+          echo "$RUNNER_TEMP/sfi-tools" >> "$GITHUB_PATH"
       - name: Compile real PuerNya Libbox for iOS arm64
         shell: bash
         working-directory: core
