@@ -1,0 +1,141 @@
+name: PuerNya dev-next iOS 16 candidate
+on:
+  push:
+    branches: [build/puer-dev-next-ios16]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CORE_SHA: 1bd617e1afff7faa51515cb8a74b63042009f555
+      APPLE_SHA: 7097f8747d852208d61a7696f97dca7f5102d21d
+      GOTOOLCHAIN: local
+      GOWORK: off
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: PuerNya/sing-box
+          ref: 1bd617e1afff7faa51515cb8a74b63042009f555
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box-for-apple
+          ref: 7097f8747d852208d61a7696f97dca7f5102d21d
+          path: apple
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.7'
+          cache: false
+      - name: Toolchain and source verification
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ -d /Applications/Xcode_26.2.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.2.app
+          fi
+          xcodebuild -version
+          go version
+          test "$(git -C core rev-parse HEAD)" = "$CORE_SHA"
+          test "$(git -C apple rev-parse HEAD)" = "$APPLE_SHA"
+          brew install ldid
+      - name: Compile real PuerNya Libbox for iOS arm64
+        shell: bash
+        working-directory: core
+        run: |
+          set -euxo pipefail
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.11
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.11
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile bind -v -target ios/arm64 -iosversion 15.0 -o Libbox.xcframework -libname box -trimpath -buildvcs=false \
+            -ldflags "-X github.com/sagernet/sing-box/constant.Version=dev-next-1bd617e1 -X internal/godebug.defaultGODEBUG=multipathtcp=0 -s -w -checklinkname=0" \
+            -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_naive_outbound,with_clash_api,with_conntrack,badlinkname,tfogo_checklinkname0,with_dhcp,with_low_memory" ./experimental/libbox
+          test -f Libbox.xcframework/Info.plist
+          cp -R Libbox.xcframework ../apple/
+      - name: Isolate candidate identifiers
+        working-directory: apple
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess
+          suffixes = {'.pbxproj','.plist','.entitlements','.swift','.xcconfig','.strings','.xcstrings'}
+          for name in subprocess.check_output(['git','ls-files','-z']).decode().split('\0'):
+              if not name: continue
+              p = pathlib.Path(name)
+              if p.suffix not in suffixes or not p.is_file(): continue
+              old = p.read_bytes()
+              new = old.replace(b'io.nekohasekai.sfavt', b'com.wangergou.puabox')
+              if new != old: p.write_bytes(new)
+          PY
+      - name: Build host and Network Extension
+        shell: bash
+        working-directory: apple
+        run: |
+          set -euxo pipefail
+          xcodebuild -project sing-box.xcodeproj -scheme SFI -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/sfi-derived" -onlyUsePackageVersionsFromResolvedFile \
+            -skipPackagePluginValidation -skipMacroValidation ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build 2>&1 | tee "$RUNNER_TEMP/sfi-build.log"
+      - name: Package and inspect experimental IPA
+        shell: bash
+        working-directory: apple
+        run: |
+          set -euxo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist/Payload"
+          app="$GITHUB_WORKSPACE/dist/Payload/sing-box.app"
+          ditto "$RUNNER_TEMP/sfi-derived/Build/Products/Release-iphoneos/sing-box.app" "$app"
+          # The upstream widget needs iOS 18. Exclude only this optional extension from the iOS 16 package.
+          find "$app" -type d -name WidgetExtension.appex -prune -exec rm -rf {} +
+          python3 - "$app" <<'PY'
+          import pathlib, plistlib, sys
+          root = pathlib.Path(sys.argv[1])
+          for p in [root, *root.rglob('*.appex')]:
+              d=plistlib.loads((p/'Info.plist').read_bytes())
+              version=d.get('MinimumOSVersion')
+              if version and tuple(map(int,version.split('.'))) > (16,5,1): raise SystemExit(f'Unsupported minimum OS {p}: {version}')
+              print(p.name,d.get('CFBundleIdentifier'),version)
+              assert d['CFBundleIdentifier'].startswith('com.wangergou.puabox')
+          assert list(root.rglob('Extension.appex')), 'Missing packet tunnel extension'
+          PY
+          function sign_bundle() {
+            local b="$1" e="$2" x
+            x=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$b/Info.plist")
+            test -f "$e"
+            ldid -S"$e" "$b/$x"
+            lipo -info "$b/$x"
+            ldid -e "$b/$x"
+          }
+          while IFS= read -r -d '' framework; do
+            x=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$framework/Info.plist")
+            ldid -S "$framework/$x"
+          done < <(find "$app" -type d -name '*.framework' -print0)
+          while IFS= read -r -d '' ext; do
+            target="$(basename "$ext" .appex)"
+            sign_bundle "$ext" "$target/$target.entitlements"
+          done < <(find "$app" -type d -name '*.appex' -print0)
+          sign_bundle "$app" SFI/SFI.entitlements
+          cd "$GITHUB_WORKSPACE/dist"
+          zip -qry PuerNya-dev-next-ios16.ipa Payload
+          rm -rf Payload
+          unzip -t PuerNya-dev-next-ios16.ipa | tail -1
+          shasum -a 256 PuerNya-dev-next-ios16.ipa > SHA256SUMS
+          printf 'PuerNya/sing-box %s\nSagerNet/sing-box-for-apple %s\niOS 16.5.1 device runtime untested\n' "$CORE_SHA" "$APPLE_SHA" > BUILD-PROVENANCE.txt
+      - name: Upload candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: PuerNya-dev-next-ios16
+          path: dist/
+          if-no-files-found: error
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcode-build-log
+          path: ${{ runner.temp }}/sfi-build.log
+          if-no-files-found: ignore
