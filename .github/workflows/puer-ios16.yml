@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       CORE_SHA: 1bd617e1afff7faa51515cb8a74b63042009f555
@@ -39,7 +39,7 @@ jobs:
           if [[ -d /Applications/Xcode_26.2.app ]]; then
             sudo xcode-select -s /Applications/Xcode_26.2.app
           fi
-          xcodebuild -version
+          xcodebuild -version | grep -F 'Xcode 26.2'
           go version
           test "$(git -C core rev-parse HEAD)" = "$CORE_SHA"
           test "$(git -C apple rev-parse HEAD)" = "$APPLE_SHA"
