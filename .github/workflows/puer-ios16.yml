@@ -173,6 +173,16 @@ jobs:
         working-directory: apple
         run: |
           set -euxo pipefail
+          git config --global http.version HTTP/1.1
+          for attempt in 1 2 3 4; do
+            if xcodebuild -resolvePackageDependencies -project sing-box.xcodeproj -scheme SFI \
+              -derivedDataPath "$RUNNER_TEMP/sfi-derived" -onlyUsePackageVersionsFromResolvedFile \
+              -scmProvider system -skipPackagePluginValidation -skipMacroValidation; then
+              break
+            fi
+            if [[ "$attempt" == 4 ]]; then exit 74; fi
+            sleep "$((10 * attempt))"
+          done
           xcodebuild -project sing-box.xcodeproj -scheme SFI -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/sfi-derived" -onlyUsePackageVersionsFromResolvedFile \
             -skipPackagePluginValidation -skipMacroValidation ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
