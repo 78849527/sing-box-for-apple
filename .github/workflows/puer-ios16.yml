@@ -51,6 +51,189 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/sfi-tools/ldid"
           file "$RUNNER_TEMP/sfi-tools/ldid" | grep -F x86_64
           echo "$RUNNER_TEMP/sfi-tools" >> "$GITHUB_PATH"
+      - name: Port PuerNya/sing 7869f22b3a64 With-At and test CONNECT locally
+        working-directory: core
+        shell: bash
+        run: |
+          set -euo pipefail
+          mod=github.com/sagernet/sing
+          test "$(go list -m -f '{{.Version}}' "$mod")" = v0.8.0-beta.10
+          go mod download "$mod"
+          dest="$GITHUB_WORKSPACE/sing-local"
+          cp -R "$(go list -m -f '{{.Dir}}' "$mod")" "$dest"
+          chmod -R u+w "$dest"
+          go mod edit -replace="$mod=$dest"
+          file="$dest/protocol/http/client.go"
+          python3 - "$file" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          s=p.read_text()
+          for before,after in [
+              ('host       string','host       string\n\twithAt string'),
+              ('headers:    options.Headers,','headers:    options.Headers.Clone(),'),
+              ('client.host = host','client.host = host\n\t\tclient.withAt = client.headers.Get("With-At")\n\t\tclient.headers.Del("With-At")'),
+              ('request.URL = &url.URL{Opaque: destination.String()}', '''target := destination.String()
+          if c.withAt != "" {
+              for _, ch := range c.withAt {
+                  if ch <= 32 || ch == 127 {
+                      _ = conn.Close()
+                      return nil, E.New("invalid With-At value")
+                  }
+              }
+              target += "@" + c.withAt
+          }
+          request.URL = &url.URL{Opaque: target}''')]:
+              if s.count(before)!=1: raise SystemExit("unexpected sing source")
+              s=s.replace(before,after)
+          p.write_text(s)
+          PY
+          cat > "$dest/protocol/http/with_at_test.go" <<'GO'
+          package http
+          import (
+            "bufio"
+            "context"
+            "net"
+            "net/http"
+            "strings"
+            "testing"
+            "time"
+            M "github.com/sagernet/sing/common/metadata"
+          )
+          func TestPuerWithAt(t *testing.T) {
+            for _, tc := range []struct{host, suffix, want string}{
+              {"proxy.test","edge.test","@edge.test"}, {"proxy.test","",""},
+              {"","edge.test",""}, {"dst.test","edge.test",""},
+            } {
+              ln,err:=net.Listen("tcp","127.0.0.1:0")
+              if err!=nil {t.Fatal(err)}
+              defer ln.Close()
+              got:=make(chan string,1)
+              go func(){
+                c,e:=ln.Accept()
+                if e!=nil{return}
+                defer c.Close()
+                c.SetDeadline(time.Now().Add(4*time.Second))
+                b:=bufio.NewReader(c)
+                var raw string
+                for {
+                  line,e:=b.ReadString('\n')
+                  if e!=nil{return}
+                  raw+=line
+                  if line=="\r\n"{break}
+                }
+                got<-raw
+                c.Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
+              }()
+              h:=http.Header{}
+              h.Set("Host",tc.host)
+              h.Set("With-At",tc.suffix)
+              client:=NewClient(Options{Server:M.ParseSocksaddr(ln.Addr().String()),Headers:h})
+              conn,err:=client.DialContext(context.Background(),"tcp",M.ParseSocksaddr("dst.test:443"))
+              if err!=nil{t.Fatal(err)}
+              conn.Close()
+              raw:=<-got
+              if !strings.HasPrefix(raw,"CONNECT dst.test:443"+tc.want+" HTTP/1.1\r\n") || strings.Contains(strings.ToLower(raw),"with-at:"){t.Fatal(raw)}
+            }
+          }
+          GO
+          gofmt -w "$file" "$dest/protocol/http/with_at_test.go"
+          go test -timeout 45s -run '^TestPuerWithAt PuerNya Libbox for iOS arm64
+        shell: bash
+        working-directory: core
+        run: |
+          set -euxo pipefail
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.11
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.11
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile bind -v -target ios/arm64 -iosversion 15.0 -o Libbox.xcframework -libname box -trimpath -buildvcs=false \
+            -ldflags "-X github.com/sagernet/sing-box/constant.Version=dev-next-1bd617e1-withat -X internal/godebug.defaultGODEBUG=multipathtcp=0 -s -w -checklinkname=0" \
+            -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_naive_outbound,with_clash_api,with_conntrack,badlinkname,tfogo_checklinkname0,with_dhcp,with_low_memory" ./experimental/libbox
+          test -f Libbox.xcframework/Info.plist
+          cp -R Libbox.xcframework ../apple/
+      - name: Isolate candidate identifiers
+        working-directory: apple
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess
+          suffixes = {'.pbxproj','.plist','.entitlements','.swift','.xcconfig','.strings','.xcstrings'}
+          for name in subprocess.check_output(['git','ls-files','-z']).decode().split('\0'):
+              if not name: continue
+              p = pathlib.Path(name)
+              if p.suffix not in suffixes or not p.is_file(): continue
+              old = p.read_bytes()
+              new = old.replace(b'io.nekohasekai.sfavt', b'com.wangergou.puabox')
+              if new != old: p.write_bytes(new)
+          PY
+      - name: Build host and Network Extension
+        shell: bash
+        working-directory: apple
+        run: |
+          set -euxo pipefail
+          xcodebuild -project sing-box.xcodeproj -scheme SFI -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/sfi-derived" -onlyUsePackageVersionsFromResolvedFile \
+            -skipPackagePluginValidation -skipMacroValidation ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build 2>&1 | tee "$RUNNER_TEMP/sfi-build.log"
+      - name: Package and inspect experimental IPA
+        shell: bash
+        working-directory: apple
+        run: |
+          set -euxo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist/Payload"
+          app="$GITHUB_WORKSPACE/dist/Payload/sing-box.app"
+          ditto "$RUNNER_TEMP/sfi-derived/Build/Products/Release-iphoneos/sing-box.app" "$app"
+          # The upstream widget needs iOS 18. Exclude only this optional extension from the iOS 16 package.
+          find "$app" -type d -name WidgetExtension.appex -prune -exec rm -rf {} +
+          python3 - "$app" <<'PY'
+          import pathlib, plistlib, sys
+          root = pathlib.Path(sys.argv[1])
+          for p in [root, *root.rglob('*.appex')]:
+              d=plistlib.loads((p/'Info.plist').read_bytes())
+              version=d.get('MinimumOSVersion')
+              if version and tuple(map(int,version.split('.'))) > (16,5,1): raise SystemExit(f'Unsupported minimum OS {p}: {version}')
+              print(p.name,d.get('CFBundleIdentifier'),version)
+              assert d['CFBundleIdentifier'].startswith('com.wangergou.puabox')
+          assert list(root.rglob('Extension.appex')), 'Missing packet tunnel extension'
+          PY
+          function sign_bundle() {
+            local b="$1" e="$2" x
+            x=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$b/Info.plist")
+            test -f "$e"
+            ldid -S"$e" "$b/$x"
+            lipo -info "$b/$x"
+            ldid -e "$b/$x"
+          }
+          while IFS= read -r -d '' framework; do
+            x=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$framework/Info.plist")
+            ldid -S "$framework/$x"
+          done < <(find "$app" -type d -name '*.framework' -print0)
+          while IFS= read -r -d '' ext; do
+            target="$(basename "$ext" .appex)"
+            sign_bundle "$ext" "$target/$target.entitlements"
+          done < <(find "$app" -type d -name '*.appex' -print0)
+          sign_bundle "$app" SFI/SFI.entitlements
+          cd "$GITHUB_WORKSPACE/dist"
+          zip -qry PuerNya-WithAt-ios16.ipa Payload
+          rm -rf Payload
+          unzip -t PuerNya-WithAt-ios16.ipa | tail -1
+          shasum -a 256 PuerNya-WithAt-ios16.ipa > SHA256SUMS
+          printf 'PuerNya/sing-box %s\nSagerNet/sing-box-for-apple %s\niOS 16.5.1 device runtime untested\n' "$CORE_SHA" "$APPLE_SHA" > BUILD-PROVENANCE.txt
+      - name: Upload candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: PuerNya-WithAt-ios16
+          path: dist/
+          if-no-files-found: error
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcode-build-log
+          path: ${{ runner.temp }}/sfi-build.log
+          if-no-files-found: ignore
+ -v "$mod/protocol/http"
+          test "$(go list -m -f '{{.Dir}}' "$mod")" = "$dest"
       - name: Compile real PuerNya Libbox for iOS arm64
         shell: bash
         working-directory: core
@@ -128,15 +311,15 @@ jobs:
           done < <(find "$app" -type d -name '*.appex' -print0)
           sign_bundle "$app" SFI/SFI.entitlements
           cd "$GITHUB_WORKSPACE/dist"
-          zip -qry PuerNya-dev-next-ios16.ipa Payload
+          zip -qry PuerNya-WithAt-ios16.ipa Payload
           rm -rf Payload
-          unzip -t PuerNya-dev-next-ios16.ipa | tail -1
-          shasum -a 256 PuerNya-dev-next-ios16.ipa > SHA256SUMS
+          unzip -t PuerNya-WithAt-ios16.ipa | tail -1
+          shasum -a 256 PuerNya-WithAt-ios16.ipa > SHA256SUMS
           printf 'PuerNya/sing-box %s\nSagerNet/sing-box-for-apple %s\niOS 16.5.1 device runtime untested\n' "$CORE_SHA" "$APPLE_SHA" > BUILD-PROVENANCE.txt
       - name: Upload candidate
         uses: actions/upload-artifact@v4
         with:
-          name: PuerNya-dev-next-ios16
+          name: PuerNya-WithAt-ios16
           path: dist/
           if-no-files-found: error
       - name: Upload build log
@@ -146,3 +329,22 @@ jobs:
           name: xcode-build-log
           path: ${{ runner.temp }}/sfi-build.log
           if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/build/puer-dev-next-ios16' && github.repository == '78849527/sing-box-for-apple'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PuerNya-WithAt-ios16
+      - name: Publish verified IPA as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          echo "With-At port from PuerNya/sing 7869f22b3a64, workflow $GITHUB_SHA" >> BUILD-PROVENANCE.txt
+          gh release create "ios16-withat-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "PuerNya iOS 16 · With-At #$GITHUB_RUN_NUMBER" --notes-file BUILD-PROVENANCE.txt PuerNya-WithAt-ios16.ipa SHA256SUMS BUILD-PROVENANCE.txt
